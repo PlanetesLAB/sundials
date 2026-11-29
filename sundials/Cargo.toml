@@ -2,6 +2,7 @@
 name = "sundials"
 version = "0.3.1"
 edition = "2024"
+documentation = "https://docs.planeteslab.org/sundials/"
 
 [dependencies]
 sundials-sys = { path = "../sundials-sys" }

@@ -13,6 +13,7 @@ links = "sundials"
 description = "Bindings to the SUNDIALS suite of Nonlinear and DAE Solvers"
 categories = ["external-ffi-bindings", "science"]
 repository = "https://github.com/Chris00/sundials-sys"
+documentation = "https://docs.planeteslab.org/sundials/sundials_sys/"
 license = "BSD-3-Clause"
 readme = "README.md"
 keywords = ["ode", "numerics", "ffi", "math", "simulation"]
