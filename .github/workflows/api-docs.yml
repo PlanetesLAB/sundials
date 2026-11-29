@@ -1,0 +1,28 @@
+name: Documentation
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docs-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  docs:
+    uses: PlanetesLAB/release-workflows/.github/workflows/api-docs.yml@main
+    with:
+      package: sundials
+      path: sundials
+      worker: sundials-api-docs
+      workspace: true
+      submodules: true
+      apt-packages: libclang-dev libsuitesparse-dev cmake
+      cloudflare-account-id: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+    secrets:
+      DEPS_TOKEN: ${{ secrets.DEPS_TOKEN }}
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
