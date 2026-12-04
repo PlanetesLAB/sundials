@@ -47,7 +47,8 @@ pub trait Preconditioner<P> {
     /// were recomputed.
     ///
     /// # Errors
-    /// A recoverable error makes CVODE retry with a smaller step.
+    /// A recoverable error makes CVODE retry with a smaller step. A failed
+    /// setup counts as a recomputation of the Jacobian data.
     fn setup(
         problem: &mut P,
         t: f64,
@@ -473,13 +474,14 @@ unsafe extern "C" fn preconditioner_setup<P, Q: Preconditioner<P>>(
     let data = unsafe { &mut *user_data.cast::<UserData<P>>() };
     let n = data.dimension;
     let (y, fy) = unsafe { (serial(y, n), serial(fy, n)) };
-    match data.guard(|problem| Q::setup(problem, t, y, fy, jok != 0, gamma)) {
-        Ok(recomputed) => {
-            unsafe { *jcur = c_int::from(recomputed) };
-            0
-        }
-        Err(code) => code,
-    }
+    let (recomputed, status) =
+        match data.guard(|problem| Q::setup(problem, t, y, fy, jok != 0, gamma)) {
+            Ok(recomputed) => (recomputed, 0),
+            // CVODE reads `jcur` even after a failed setup.
+            Err(code) => (true, code),
+        };
+    unsafe { *jcur = c_int::from(recomputed) };
+    status
 }
 
 #[allow(clippy::too_many_arguments, clippy::many_single_char_names)]
@@ -581,6 +583,7 @@ mod tests {
     struct Decay {
         rate: f64,
         rhs_calls: usize,
+        setups: i64,
     }
 
     impl Problem for Decay {
@@ -639,6 +642,7 @@ mod tests {
         Decay {
             rate: 1.0,
             rhs_calls: 0,
+            setups: 0,
         }
     }
 
@@ -694,6 +698,63 @@ mod tests {
         let before = state.slice().to_vec();
         solver.integrate(2.0, &mut state, &mut time).unwrap();
         assert!((state.slice()[0] - before[0]).abs() < 1e-7);
+    }
+
+    /// Recomputes on every setup, whatever `jok`, and fails every third time.
+    struct FailingPreconditioner;
+
+    impl Preconditioner<Decay> for FailingPreconditioner {
+        fn setup(
+            problem: &mut Decay,
+            _t: f64,
+            _y: &[f64],
+            _fy: &[f64],
+            _jok: bool,
+            _gamma: f64,
+        ) -> Result<bool, CallbackError> {
+            problem.setups += 1;
+            if problem.setups % 3 == 0 {
+                Err(CallbackError::Recoverable)
+            } else {
+                Ok(true)
+            }
+        }
+
+        fn solve(
+            problem: &mut Decay,
+            t: f64,
+            y: &[f64],
+            fy: &[f64],
+            r: &[f64],
+            z: &mut [f64],
+            gamma: f64,
+            delta: f64,
+            side: PreconditionerType,
+        ) -> Result<(), CallbackError> {
+            DecayPreconditioner::solve(problem, t, y, fy, r, z, gamma, delta, side)
+        }
+    }
+
+    #[test]
+    fn failed_setup_counts_as_preconditioner_evaluation() {
+        let ctx = SunContext::new();
+        let mut state = NVector::new_serial(1, &ctx).unwrap();
+        state.slice_mut()[0] = 1.0;
+        let linear = LinearSolver::spgmr(&state).unwrap();
+        let mut solver = Cvode::new_bdf(&ctx, decay());
+        solver.init(0.0, &state).unwrap();
+        solver.set_tolerances(1e-8, &state.clone()).unwrap();
+        solver.set_linear_solver(linear).unwrap();
+        solver
+            .set_preconditioner::<FailingPreconditioner>()
+            .unwrap();
+        let mut time = 0.0;
+        solver.integrate(10.0, &mut state, &mut time).unwrap();
+        let mut evaluations = 0;
+        unsafe { sundials_sys::CVodeGetNumPrecEvals(solver.as_raw(), &raw mut evaluations) };
+        let setups = solver.user_data().setups;
+        assert!(setups >= 3);
+        assert_eq!(evaluations, setups);
     }
 
     struct Failing {
