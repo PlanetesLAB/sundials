@@ -45,7 +45,7 @@ unsafe fn checked_parts(raw: N_Vector) -> Result<(*mut f64, usize), SerialVector
     Ok((data, len))
 }
 
-impl<'a> SerialVectorView<'a> {
+impl SerialVectorView<'_> {
     /// Borrow a callback vector as a read-only slice.
     ///
     /// # Safety
@@ -67,7 +67,7 @@ impl<'a> SerialVectorView<'a> {
     }
 }
 
-impl<'a> SerialVectorViewMut<'a> {
+impl SerialVectorViewMut<'_> {
     /// Borrow a callback vector as a mutable slice.
     ///
     /// # Safety

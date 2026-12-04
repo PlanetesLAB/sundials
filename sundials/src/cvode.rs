@@ -53,12 +53,21 @@ impl<'ctx> Cvode<'ctx> {
     /// # Safety
     /// The data referenced by `data` must outlive the `Cvode` solver instance.
     /// Modifying or dropping the data while CVODE is still using it will cause undefined behavior.
+    ///
+    /// # Errors
+    /// Returns the CVODE status if the user data cannot be set.
     pub unsafe fn set_userdata<T>(&mut self, data: &mut T) -> Result<(), CvodeError> {
         CvodeError::from_raw(unsafe {
             CVodeSetUserData(self.ptr, std::ptr::from_mut::<T>(data).cast::<c_void>())
         })
     }
 
+    /// Initialize CVODE with the right-hand side, the initial time and the
+    /// initial state, whose length sets the problem dimension.
+    ///
+    /// # Errors
+    /// Returns an error if the solver is already initialized, `y` belongs to
+    /// another context, or CVODE rejects the initialization.
     pub fn init(&mut self, rhs: CVRhsFn, t0: f64, y: &NVector<'ctx>) -> Result<(), CvodeError> {
         if self.dimension.is_some() {
             return Err(CvodeError::AlreadyInitialized);
@@ -69,11 +78,21 @@ impl<'ctx> Cvode<'ctx> {
         Ok(())
     }
 
+    /// Restart the integration from `t0` and `y`, keeping all settings.
+    ///
+    /// # Errors
+    /// Returns an error if `y` belongs to another context or has the wrong
+    /// length, or CVODE rejects the restart.
     pub fn reinit(&mut self, t0: f64, y: &NVector<'ctx>) -> Result<(), CvodeError> {
         self.check_vector("state", y)?;
         CvodeError::from_raw(unsafe { CVodeReInit(self.ptr, t0, y.as_raw()) })
     }
 
+    /// Set a scalar relative and a vector absolute tolerance.
+    ///
+    /// # Errors
+    /// Returns an error if `abstol` belongs to another context or has the
+    /// wrong length, or CVODE rejects the tolerances.
     pub fn set_tolerances(
         &mut self,
         reltol: f64,
@@ -84,6 +103,10 @@ impl<'ctx> Cvode<'ctx> {
     }
 
     /// Attach a linear solver and take ownership of it and its optional matrix.
+    ///
+    /// # Errors
+    /// Returns an error if a linear solver is already attached, the solver
+    /// belongs to another context or has another dimension, or CVODE rejects it.
     pub fn set_linear_solver(&mut self, linsol: LinearSolver<'ctx>) -> Result<(), CvodeError> {
         if self.linear_solver.is_some() {
             return Err(CvodeError::LinearSolverAlreadyAttached);
@@ -100,6 +123,10 @@ impl<'ctx> Cvode<'ctx> {
     }
 
     /// Register an explicit Jacobian callback for a matrix-based solver.
+    ///
+    /// # Errors
+    /// Returns the linear-solver interface status if CVODE rejects the
+    /// callback, for example without an attached linear solver.
     pub fn set_jacobian(&mut self, jacobian: CVLsJacFn) -> Result<(), CvodeError> {
         let status = unsafe { CVodeSetJacFn(self.ptr, jacobian) };
         if status == 0 {
@@ -125,6 +152,11 @@ impl<'ctx> Cvode<'ctx> {
         CvodeError::from_raw(retval)
     }
 
+    /// Take one internal step towards `tout`, storing the solution in `y` and
+    /// the time reached in `t`.
+    ///
+    /// # Errors
+    /// As [`integrate`](Self::integrate).
     pub fn integrate_one_step(
         &mut self,
         tout: f64,
@@ -159,6 +191,12 @@ impl<'ctx> Cvode<'ctx> {
         h
     }
 
+    /// Register the preconditioner setup and solve callbacks for an iterative
+    /// linear solver.
+    ///
+    /// # Errors
+    /// Returns the linear-solver interface status if CVODE rejects the
+    /// callbacks, for example without an attached linear solver.
     pub fn set_preconditioner(
         &mut self,
         setup: CVLsPrecSetupFn,
@@ -176,6 +214,11 @@ impl<'ctx> Cvode<'ctx> {
         unsafe { CVodeWFtolerances(self.ptr, efun) };
     }
 
+    /// Set inequality constraints on the solution components.
+    ///
+    /// # Errors
+    /// Returns an error if `constraints` belongs to another context or has the
+    /// wrong length, or CVODE rejects the constraints.
     pub fn set_constraints(&mut self, constraints: &NVector<'ctx>) -> Result<(), CvodeError> {
         self.check_vector("constraints", constraints)?;
         CvodeError::from_raw(unsafe { CVodeSetConstraints(self.ptr, constraints.as_raw()) })

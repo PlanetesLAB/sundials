@@ -235,6 +235,9 @@ impl<'ctx> Kinsol<'ctx> {
 
     /// Initialize the nonlinear system callback and vector template.
     ///
+    /// # Errors
+    /// Returns an error if the solver is already initialized, `template`
+    /// belongs to another context, or KINSOL rejects the initialization.
     pub fn init(&mut self, function: KINSysFn, template: &NVector) -> Result<(), KinsolError> {
         if self.dimension.is_some() {
             return Err(KinsolError::AlreadyInitialized);
@@ -253,6 +256,10 @@ impl<'ctx> Kinsol<'ctx> {
     }
 
     /// Replace the nonlinear system callback without reallocating the solver.
+    ///
+    /// # Errors
+    /// Returns an error if the solver is not initialized or KINSOL rejects the
+    /// callback.
     pub fn set_system_function(&mut self, function: KINSysFn) -> Result<(), KinsolError> {
         if self.dimension.is_none() {
             return Err(KinsolError::NotInitialized);
@@ -265,6 +272,9 @@ impl<'ctx> Kinsol<'ctx> {
     /// # Safety
     /// `data` must remain at a stable address and outlive this solver or be
     /// detached before it is dropped.
+    ///
+    /// # Errors
+    /// Returns the KINSOL status if the user data cannot be set.
     pub unsafe fn set_user_data<T>(&mut self, data: &mut T) -> Result<(), KinsolError> {
         KinsolError::check_main(unsafe {
             KINSetUserData(self.ptr, std::ptr::from_mut(data).cast::<c_void>())
@@ -273,6 +283,11 @@ impl<'ctx> Kinsol<'ctx> {
 
     /// Attach and own a linear solver and its optional matrix. KINSOL requires
     /// right preconditioning for iterative linear solvers.
+    ///
+    /// # Errors
+    /// Returns an error if a linear solver is already attached, the solver is
+    /// not initialized, the linear solver belongs to another context or has
+    /// another dimension, or KINSOL rejects it.
     pub fn set_linear_solver(
         &mut self,
         linear_solver: LinearSolver<'ctx>,
@@ -298,6 +313,11 @@ impl<'ctx> Kinsol<'ctx> {
         Ok(())
     }
 
+    /// Register the preconditioner setup and solve callbacks.
+    ///
+    /// # Errors
+    /// Returns the linear-solver interface status if KINSOL rejects the
+    /// callbacks, for example without an attached linear solver.
     pub fn set_preconditioner(
         &mut self,
         setup: KINLsPrecSetupFn,
@@ -307,6 +327,10 @@ impl<'ctx> Kinsol<'ctx> {
     }
 
     /// Override KINSOL's default finite-difference Jacobian-vector product.
+    ///
+    /// # Errors
+    /// Returns the linear-solver interface status if KINSOL rejects the
+    /// callback, for example without an attached linear solver.
     pub fn set_jacobian_times_vector(
         &mut self,
         function: KINLsJacTimesVecFn,
@@ -315,35 +339,67 @@ impl<'ctx> Kinsol<'ctx> {
     }
 
     /// Set component-wise inequality constraints. KINSOL copies the vector.
+    ///
+    /// # Errors
+    /// Returns an error if `constraints` belongs to another context or has the
+    /// wrong length, or KINSOL rejects the constraints.
     pub fn set_constraints(&mut self, constraints: &NVector) -> Result<(), KinsolError> {
         self.validate_length("constraints", constraints)?;
         KinsolError::check_main(unsafe { KINSetConstraints(self.ptr, constraints.as_raw()) })
     }
 
+    /// Set the maximum number of nonlinear iterations.
+    ///
+    /// # Errors
+    /// Returns the KINSOL status if the value is rejected.
     pub fn set_max_iterations(&mut self, iterations: c_long) -> Result<(), KinsolError> {
         KinsolError::check_main(unsafe { KINSetNumMaxIters(self.ptr, iterations) })
     }
 
+    /// Set the maximum number of nonlinear iterations between preconditioner setups.
+    ///
+    /// # Errors
+    /// Returns the KINSOL status if the value is rejected.
     pub fn set_max_setup_calls(&mut self, calls: c_long) -> Result<(), KinsolError> {
         KinsolError::check_main(unsafe { KINSetMaxSetupCalls(self.ptr, calls) })
     }
 
+    /// Set the stopping tolerance on the scaled maximum norm of the system function.
+    ///
+    /// # Errors
+    /// Returns the KINSOL status if the value is rejected.
     pub fn set_function_norm_tolerance(&mut self, tolerance: f64) -> Result<(), KinsolError> {
         KinsolError::check_main(unsafe { KINSetFuncNormTol(self.ptr, tolerance) })
     }
 
+    /// Set the stopping tolerance on the minimum scaled step length.
+    ///
+    /// # Errors
+    /// Returns the KINSOL status if the value is rejected.
     pub fn set_scaled_step_tolerance(&mut self, tolerance: f64) -> Result<(), KinsolError> {
         KinsolError::check_main(unsafe { KINSetScaledStepTol(self.ptr, tolerance) })
     }
 
+    /// Set the maximum allowable scaled length of a Newton step.
+    ///
+    /// # Errors
+    /// Returns the KINSOL status if the value is rejected.
     pub fn set_max_newton_step(&mut self, length: f64) -> Result<(), KinsolError> {
         KinsolError::check_main(unsafe { KINSetMaxNewtonStep(self.ptr, length) })
     }
 
+    /// Set the maximum number of beta-condition failures in the line search.
+    ///
+    /// # Errors
+    /// Returns the KINSOL status if the value is rejected.
     pub fn set_max_beta_failures(&mut self, failures: c_long) -> Result<(), KinsolError> {
         KinsolError::check_main(unsafe { KINSetMaxBetaFails(self.ptr, failures) })
     }
 
+    /// Set the relative error in computing the system function.
+    ///
+    /// # Errors
+    /// Returns the KINSOL status if the value is rejected.
     pub fn set_relative_function_error(&mut self, relative_error: f64) -> Result<(), KinsolError> {
         KinsolError::check_main(unsafe { KINSetRelErrFunc(self.ptr, relative_error) })
     }
@@ -352,6 +408,10 @@ impl<'ctx> Kinsol<'ctx> {
     ///
     /// A successful return reports why KINSOL stopped. Callers should apply
     /// problem-specific post-validation before accepting `StepToleranceReached`.
+    ///
+    /// # Errors
+    /// Returns an error if a vector belongs to another context or has the
+    /// wrong length, or KINSOL fails to solve the system.
     pub fn solve(
         &mut self,
         solution: &mut NVector,
@@ -381,6 +441,9 @@ impl<'ctx> Kinsol<'ctx> {
     }
 
     /// Read nonlinear and linear statistics from the most recent solve.
+    ///
+    /// # Errors
+    /// Returns the KINSOL status if a statistic cannot be read.
     pub fn statistics(&self) -> Result<KinsolStatistics, KinsolError> {
         let mut nonlinear_iterations: c_long = 0;
         let mut function_evaluations: c_long = 0;

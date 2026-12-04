@@ -63,6 +63,11 @@ impl<'ctx> DenseMatrix<'ctx> {
         self.ptr
     }
 
+    /// Borrow the entries mutably.
+    ///
+    /// # Panics
+    /// Panics if SUNDIALS no longer reports the owned matrix as dense, which
+    /// cannot happen through this API.
     pub fn view_mut(&mut self) -> DenseMatrixViewMut<'_> {
         // The matrix is owned and exclusively borrowed for this view.
         unsafe { DenseMatrixViewMut::from_raw(self.ptr) }
@@ -125,11 +130,11 @@ impl std::fmt::Display for DenseMatrixViewError {
 
 impl std::error::Error for DenseMatrixViewError {}
 
-impl<'a> DenseMatrixViewMut<'a> {
+impl DenseMatrixViewMut<'_> {
     /// Borrow a SUNDIALS-owned dense matrix from a callback pointer.
     ///
     /// # Safety
-    /// `raw` must point to a live `SUNMatrix` for the entire lifetime `'a`.
+    /// `raw` must point to a live `SUNMatrix` for the entire lifetime of the view.
     /// The caller must have exclusive access to its entries during that time;
     /// in particular, no other Rust or C code may access or resize the matrix
     /// while this view exists.
@@ -223,7 +228,10 @@ mod tests {
             let mut view = unsafe { DenseMatrixViewMut::from_raw(raw) }.unwrap();
             assert_eq!((view.rows(), view.columns()), (2, 3));
             *view.get_mut(1, 2).unwrap() = 7.0;
-            assert_eq!(view.data()[5], 7.0);
+            assert!(std::ptr::eq(
+                &raw const view.data()[5],
+                view.get(1, 2).unwrap()
+            ));
             assert_eq!(view.get(1, 2), Some(&7.0));
             assert!(view.get_mut(2, 0).is_none());
             assert!(view.get_mut(0, 3).is_none());
