@@ -11,7 +11,7 @@ mod nvector;
 mod vector_view;
 
 pub use callback::CallbackError;
-pub use context::SunContext;
+pub use context::{SunContext, SunLogger};
 pub use cvode::{Cvode, CvodeError};
 pub use dense_matrix::{DenseMatrix, DenseMatrixError, DenseMatrixViewError, DenseMatrixViewMut};
 pub use kinsol::{
