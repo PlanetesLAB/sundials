@@ -1,14 +1,16 @@
 #![allow(clippy::cast_possible_wrap)]
 #![allow(clippy::inline_always)]
 
+mod callback;
 mod context;
-mod cvode;
+pub mod cvode;
 mod dense_matrix;
 mod kinsol;
 mod linear_solver;
 mod nvector;
 mod vector_view;
 
+pub use callback::CallbackError;
 pub use context::SunContext;
 pub use cvode::{Cvode, CvodeError};
 pub use dense_matrix::{DenseMatrix, DenseMatrixError, DenseMatrixViewError, DenseMatrixViewMut};

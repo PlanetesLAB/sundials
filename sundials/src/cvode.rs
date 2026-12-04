@@ -1,44 +1,112 @@
-use std::ffi::{CString, c_void};
+use std::ffi::{CString, c_int, c_void};
 use std::marker::PhantomData;
+use std::mem::ManuallyDrop;
+use std::panic::resume_unwind;
+use std::ptr::NonNull;
 
 use sundials_sys::{
-    CV_BDF, CV_NORMAL, CV_ONE_STEP, CVEwtFn, CVLsJacFn, CVLsPrecSetupFn, CVLsPrecSolveFn, CVRhsFn,
-    CVode, CVodeCreate, CVodeFree, CVodeGetCurrentStep, CVodeGetCurrentTime, CVodeGetLastStep,
-    CVodeInit, CVodePrintAllStats, CVodeReInit, CVodeSVtolerances, CVodeSetConstraints,
-    CVodeSetEpsLin, CVodeSetEtaConvFail, CVodeSetInitStep, CVodeSetJacEvalFrequency, CVodeSetJacFn,
-    CVodeSetLSetupFrequency, CVodeSetLinearSolver, CVodeSetMaxConvFails, CVodeSetMaxErrTestFails,
-    CVodeSetMaxHnilWarns, CVodeSetMaxNonlinIters, CVodeSetMaxNumConstraintFails,
-    CVodeSetMaxNumSteps, CVodeSetMaxOrd, CVodeSetMaxStep, CVodeSetMinStep, CVodeSetPreconditioner,
-    CVodeSetStabLimDet, CVodeSetUserData, CVodeWFtolerances, FILE, SUNContext,
-    SUNOutputFormat_SUN_OUTPUTFORMAT_TABLE, fclose, fopen,
+    CV_BDF, CV_NORMAL, CV_ONE_STEP, CVode, CVodeCreate, CVodeFree, CVodeGetCurrentStep,
+    CVodeGetCurrentTime, CVodeGetLastStep, CVodeInit, CVodePrintAllStats, CVodeReInit,
+    CVodeSVtolerances, CVodeSetConstraints, CVodeSetEpsLin, CVodeSetEtaConvFail, CVodeSetInitStep,
+    CVodeSetJacEvalFrequency, CVodeSetLSetupFrequency, CVodeSetLinearSolver, CVodeSetMaxConvFails,
+    CVodeSetMaxErrTestFails, CVodeSetMaxHnilWarns, CVodeSetMaxNonlinIters,
+    CVodeSetMaxNumConstraintFails, CVodeSetMaxNumSteps, CVodeSetMaxOrd, CVodeSetMaxStep,
+    CVodeSetMinStep, CVodeSetPreconditioner, CVodeSetStabLimDet, CVodeSetUserData,
+    CVodeWFtolerances, FILE, N_Vector, SUNContext, SUNOutputFormat_SUN_OUTPUTFORMAT_TABLE, fclose,
+    fopen,
 };
 
-use crate::{LinearSolver, NVector, SunContext};
+use crate::callback::{UserData, serial, serial_mut};
+use crate::{CallbackError, LinearSolver, NVector, PreconditionerType, SunContext};
 
-pub struct Cvode<'ctx> {
+/// An ODE system $\dot y = f(t, y)$ integrated by [`Cvode`].
+pub trait Problem {
+    /// Evaluate $f(t, y)$ into `ydot`.
+    ///
+    /// # Errors
+    /// A recoverable error makes CVODE retry with a smaller step.
+    fn rhs(&mut self, t: f64, y: &[f64], ydot: &mut [f64]) -> Result<(), CallbackError>;
+}
+
+/// Error weights computed by the problem, registered with
+/// [`Cvode::set_wf_tolerances`].
+pub trait ErrorWeights: Problem {
+    /// Fill `ewt` with the error weights for the state `y`.
+    ///
+    /// # Errors
+    /// Any error stops the integration.
+    fn error_weights(&mut self, y: &[f64], ewt: &mut [f64]) -> Result<(), CallbackError>;
+}
+
+/// A preconditioner for an iterative linear solver, registered with
+/// [`Cvode::set_preconditioner`]. Implemented by a type that is never
+/// constructed, so that the choice is made once, at registration.
+pub trait Preconditioner<P> {
+    /// Prepare the preconditioner for $M = I - \gamma J$. `jok` is true when
+    /// saved Jacobian data may be reused. Returns whether the Jacobian data
+    /// were recomputed.
+    ///
+    /// # Errors
+    /// A recoverable error makes CVODE retry with a smaller step.
+    fn setup(
+        problem: &mut P,
+        t: f64,
+        y: &[f64],
+        fy: &[f64],
+        jok: bool,
+        gamma: f64,
+    ) -> Result<bool, CallbackError>;
+
+    /// Solve $P z = r$ to the tolerance `delta`.
+    ///
+    /// # Errors
+    /// A recoverable error makes CVODE retry with a smaller step.
+    #[allow(clippy::too_many_arguments)]
+    fn solve(
+        problem: &mut P,
+        t: f64,
+        y: &[f64],
+        fy: &[f64],
+        r: &[f64],
+        z: &mut [f64],
+        gamma: f64,
+        delta: f64,
+        side: PreconditionerType,
+    ) -> Result<(), CallbackError>;
+}
+
+pub struct Cvode<'ctx, P> {
     ptr: *mut c_void,
     ctx: SUNContext,
+    /// Registered as CVODE user data; owned, freed after CVODE.
+    user_data: NonNull<UserData<P>>,
     linear_solver: Option<LinearSolver<'ctx>>,
     dimension: Option<usize>,
     context: PhantomData<&'ctx SunContext>,
+    owns: PhantomData<UserData<P>>,
 }
 
-impl<'ctx> Cvode<'ctx> {
-    /// Create a new CVODE solver in BDF mode with the given context.
+impl<'ctx, P: Problem> Cvode<'ctx, P> {
+    /// Create a new CVODE solver in BDF mode that owns `problem`.
     ///
     /// # Panics
     /// Panics if the solver creation fails (i.e., if the returned pointer is null
     /// which can happen if there is an issue with the context).
     #[must_use]
-    pub fn new_bdf(ctx: &'ctx SunContext) -> Self {
+    pub fn new_bdf(ctx: &'ctx SunContext, problem: P) -> Self {
         let p = unsafe { CVodeCreate(CV_BDF, ctx.as_raw()) };
         assert!(!p.is_null());
+        let user_data = NonNull::from(Box::leak(Box::new(UserData::new(problem))));
+        let status = unsafe { CVodeSetUserData(p, user_data.as_ptr().cast::<c_void>()) };
+        assert_eq!(status, 0, "CVODE rejected the user data");
         Self {
             ptr: p,
             ctx: ctx.as_raw(),
+            user_data,
             linear_solver: None,
             dimension: None,
             context: PhantomData,
+            owns: PhantomData,
         }
     }
 
@@ -48,33 +116,43 @@ impl<'ctx> Cvode<'ctx> {
         self.ptr
     }
 
-    /// Set user data.
-    ///
-    /// # Safety
-    /// The data referenced by `data` must outlive the `Cvode` solver instance.
-    /// Modifying or dropping the data while CVODE is still using it will cause undefined behavior.
-    ///
-    /// # Errors
-    /// Returns the CVODE status if the user data cannot be set.
-    pub unsafe fn set_userdata<T>(&mut self, data: &mut T) -> Result<(), CvodeError> {
-        CvodeError::from_raw(unsafe {
-            CVodeSetUserData(self.ptr, std::ptr::from_mut::<T>(data).cast::<c_void>())
-        })
+    #[must_use]
+    #[inline]
+    pub fn user_data(&self) -> &P {
+        // CVODE uses the user data only during `integrate`, which borrows `self` mutably.
+        unsafe { &self.user_data.as_ref().problem }
     }
 
-    /// Initialize CVODE with the right-hand side, the initial time and the
-    /// initial state, whose length sets the problem dimension.
+    #[must_use]
+    #[inline]
+    pub fn user_data_mut(&mut self) -> &mut P {
+        unsafe { &mut self.user_data.as_mut().problem }
+    }
+
+    /// Free the solver and return its user data.
+    #[must_use]
+    pub fn into_user_data(self) -> P {
+        let mut solver = ManuallyDrop::new(self);
+        unsafe { CVodeFree(&raw mut solver.ptr) };
+        // The linear solver may be freed only after CVODE.
+        drop(unsafe { std::ptr::read(&raw const solver.linear_solver) });
+        unsafe { Box::from_raw(solver.user_data.as_ptr()) }.problem
+    }
+
+    /// Initialize CVODE with the initial time and the initial state, whose
+    /// length sets the problem dimension.
     ///
     /// # Errors
     /// Returns an error if the solver is already initialized, `y` belongs to
     /// another context, or CVODE rejects the initialization.
-    pub fn init(&mut self, rhs: CVRhsFn, t0: f64, y: &NVector<'ctx>) -> Result<(), CvodeError> {
+    pub fn init(&mut self, t0: f64, y: &NVector<'ctx>) -> Result<(), CvodeError> {
         if self.dimension.is_some() {
             return Err(CvodeError::AlreadyInitialized);
         }
         self.check_context(y.context_raw())?;
-        CvodeError::from_raw(unsafe { CVodeInit(self.ptr, rhs, t0, y.as_raw()) })?;
+        CvodeError::from_raw(unsafe { CVodeInit(self.ptr, Some(rhs::<P>), t0, y.as_raw()) })?;
         self.dimension = Some(y.len());
+        unsafe { self.user_data.as_mut() }.dimension = y.len();
         Ok(())
     }
 
@@ -122,25 +200,14 @@ impl<'ctx> Cvode<'ctx> {
         Ok(())
     }
 
-    /// Register an explicit Jacobian callback for a matrix-based solver.
-    ///
-    /// # Errors
-    /// Returns the linear-solver interface status if CVODE rejects the
-    /// callback, for example without an attached linear solver.
-    pub fn set_jacobian(&mut self, jacobian: CVLsJacFn) -> Result<(), CvodeError> {
-        let status = unsafe { CVodeSetJacFn(self.ptr, jacobian) };
-        if status == 0 {
-            Ok(())
-        } else {
-            Err(CvodeError::LinearInterface(status))
-        }
-    }
-
     /// Integrate the ODE system up to time `tout`, storing the solution in `y` and the actual time reached in `t`.
     ///
     /// # Errors
     /// Returns an error if the integration fails, which can happen for various reasons such as exceeding
     /// the maximum number of steps, convergence failures, or issues with the right-hand side function.
+    ///
+    /// # Panics
+    /// Resumes a panic raised in a callback.
     pub fn integrate(
         &mut self,
         tout: f64,
@@ -149,6 +216,7 @@ impl<'ctx> Cvode<'ctx> {
     ) -> Result<(), CvodeError> {
         self.check_vector("state", y)?;
         let retval = unsafe { CVode(self.ptr, tout, y.as_raw(), t, CV_NORMAL) };
+        self.resume_panic();
         CvodeError::from_raw(retval)
     }
 
@@ -157,6 +225,9 @@ impl<'ctx> Cvode<'ctx> {
     ///
     /// # Errors
     /// As [`integrate`](Self::integrate).
+    ///
+    /// # Panics
+    /// Resumes a panic raised in a callback.
     pub fn integrate_one_step(
         &mut self,
         tout: f64,
@@ -164,7 +235,15 @@ impl<'ctx> Cvode<'ctx> {
         t: &mut f64,
     ) -> Result<(), CvodeError> {
         self.check_vector("state", y)?;
-        CvodeError::from_raw(unsafe { CVode(self.ptr, tout, y.as_raw(), t, CV_ONE_STEP) })
+        let retval = unsafe { CVode(self.ptr, tout, y.as_raw(), t, CV_ONE_STEP) };
+        self.resume_panic();
+        CvodeError::from_raw(retval)
+    }
+
+    fn resume_panic(&mut self) {
+        if let Some(payload) = unsafe { self.user_data.as_mut() }.panic.take() {
+            resume_unwind(payload);
+        }
     }
 
     #[must_use]
@@ -191,18 +270,19 @@ impl<'ctx> Cvode<'ctx> {
         h
     }
 
-    /// Register the preconditioner setup and solve callbacks for an iterative
-    /// linear solver.
+    /// Register the preconditioner `Q` for an iterative linear solver.
     ///
     /// # Errors
     /// Returns the linear-solver interface status if CVODE rejects the
-    /// callbacks, for example without an attached linear solver.
-    pub fn set_preconditioner(
-        &mut self,
-        setup: CVLsPrecSetupFn,
-        solve: CVLsPrecSolveFn,
-    ) -> Result<(), CvodeError> {
-        let status = unsafe { CVodeSetPreconditioner(self.ptr, setup, solve) };
+    /// preconditioner, for example without an attached linear solver.
+    pub fn set_preconditioner<Q: Preconditioner<P>>(&mut self) -> Result<(), CvodeError> {
+        let status = unsafe {
+            CVodeSetPreconditioner(
+                self.ptr,
+                Some(preconditioner_setup::<P, Q>),
+                Some(preconditioner_solve::<P, Q>),
+            )
+        };
         if status == 0 {
             Ok(())
         } else {
@@ -210,8 +290,12 @@ impl<'ctx> Cvode<'ctx> {
         }
     }
 
-    pub fn set_wf_tolerances(&mut self, efun: CVEwtFn) {
-        unsafe { CVodeWFtolerances(self.ptr, efun) };
+    /// Use the problem's own error weights.
+    pub fn set_wf_tolerances(&mut self)
+    where
+        P: ErrorWeights,
+    {
+        unsafe { CVodeWFtolerances(self.ptr, Some(error_weights::<P>)) };
     }
 
     /// Set inequality constraints on the solution components.
@@ -334,10 +418,93 @@ impl<'ctx> Cvode<'ctx> {
     }
 }
 
-impl Drop for Cvode<'_> {
+impl<P> Drop for Cvode<'_, P> {
     #[inline(always)]
     fn drop(&mut self) {
         unsafe { CVodeFree(&raw mut self.ptr) };
+        // CVODE no longer holds the user data.
+        drop(unsafe { Box::from_raw(self.user_data.as_ptr()) });
+    }
+}
+
+// The callbacks below receive the `UserData<P>` registered by `Cvode<P>`.
+// CVODE calls them only from within `CVode`, during which `Cvode` is borrowed
+// mutably, and passes distinct serial vectors of the problem dimension, all
+// clones of the state given to `init`.
+
+unsafe extern "C" fn rhs<P: Problem>(
+    t: f64,
+    y: N_Vector,
+    ydot: N_Vector,
+    user_data: *mut c_void,
+) -> c_int {
+    let data = unsafe { &mut *user_data.cast::<UserData<P>>() };
+    let n = data.dimension;
+    let (y, ydot) = unsafe { (serial(y, n), serial_mut(ydot, n)) };
+    match data.guard(|problem| problem.rhs(t, y, ydot)) {
+        Ok(()) => 0,
+        Err(code) => code,
+    }
+}
+
+unsafe extern "C" fn error_weights<P: ErrorWeights>(
+    y: N_Vector,
+    ewt: N_Vector,
+    user_data: *mut c_void,
+) -> c_int {
+    let data = unsafe { &mut *user_data.cast::<UserData<P>>() };
+    let n = data.dimension;
+    let (y, ewt) = unsafe { (serial(y, n), serial_mut(ewt, n)) };
+    match data.guard(|problem| problem.error_weights(y, ewt)) {
+        Ok(()) => 0,
+        Err(code) => code,
+    }
+}
+
+unsafe extern "C" fn preconditioner_setup<P, Q: Preconditioner<P>>(
+    t: f64,
+    y: N_Vector,
+    fy: N_Vector,
+    jok: c_int,
+    jcur: *mut c_int,
+    gamma: f64,
+    user_data: *mut c_void,
+) -> c_int {
+    let data = unsafe { &mut *user_data.cast::<UserData<P>>() };
+    let n = data.dimension;
+    let (y, fy) = unsafe { (serial(y, n), serial(fy, n)) };
+    match data.guard(|problem| Q::setup(problem, t, y, fy, jok != 0, gamma)) {
+        Ok(recomputed) => {
+            unsafe { *jcur = c_int::from(recomputed) };
+            0
+        }
+        Err(code) => code,
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::many_single_char_names)]
+unsafe extern "C" fn preconditioner_solve<P, Q: Preconditioner<P>>(
+    t: f64,
+    y: N_Vector,
+    fy: N_Vector,
+    r: N_Vector,
+    z: N_Vector,
+    gamma: f64,
+    delta: f64,
+    lr: c_int,
+    user_data: *mut c_void,
+) -> c_int {
+    let data = unsafe { &mut *user_data.cast::<UserData<P>>() };
+    let n = data.dimension;
+    let (y, fy, r, z) = unsafe { (serial(y, n), serial(fy, n), serial(r, n), serial_mut(z, n)) };
+    let side = if lr == 1 {
+        PreconditionerType::Left
+    } else {
+        PreconditionerType::Right
+    };
+    match data.guard(|problem| Q::solve(problem, t, y, fy, r, z, gamma, delta, side)) {
+        Ok(()) => 0,
+        Err(code) => code,
     }
 }
 
@@ -407,42 +574,76 @@ impl CvodeError {
 
 #[cfg(test)]
 mod tests {
-    use sundials_sys::{N_VGetArrayPointer_Serial, N_Vector, SUNMatrix};
-
     use super::*;
-    use crate::{DenseMatrix, DenseMatrixViewMut};
+    use crate::{DenseMatrix, SpgmrOptions};
 
-    unsafe extern "C" fn decay(
-        _time: f64,
-        state: N_Vector,
-        derivative: N_Vector,
-        _user_data: *mut c_void,
-    ) -> i32 {
-        let state_ptr = unsafe { N_VGetArrayPointer_Serial(state) };
-        let derivative_ptr = unsafe { N_VGetArrayPointer_Serial(derivative) };
-        unsafe { derivative_ptr.write(-state_ptr.read()) };
-        0
+    /// $\dot y = -k y$.
+    struct Decay {
+        rate: f64,
+        rhs_calls: usize,
     }
 
-    unsafe extern "C" fn decay_jacobian(
-        _time: f64,
-        _state: N_Vector,
-        _derivative: N_Vector,
-        matrix: SUNMatrix,
-        _user_data: *mut c_void,
-        _tmp1: N_Vector,
-        _tmp2: N_Vector,
-        _tmp3: N_Vector,
-    ) -> i32 {
-        let Ok(mut matrix) = (unsafe { DenseMatrixViewMut::from_raw(matrix) }) else {
-            return -1;
-        };
-        *matrix.get_mut(0, 0).unwrap() = -1.0;
-        0
+    impl Problem for Decay {
+        fn rhs(&mut self, _t: f64, y: &[f64], ydot: &mut [f64]) -> Result<(), CallbackError> {
+            self.rhs_calls += 1;
+            for (d, &v) in ydot.iter_mut().zip(y) {
+                *d = -self.rate * v;
+            }
+            Ok(())
+        }
+    }
+
+    impl ErrorWeights for Decay {
+        fn error_weights(&mut self, y: &[f64], ewt: &mut [f64]) -> Result<(), CallbackError> {
+            for (w, &v) in ewt.iter_mut().zip(y) {
+                *w = 1.0 / (1e-8 * v.abs() + 1e-10);
+            }
+            Ok(())
+        }
+    }
+
+    /// Exact inverse of $I - \gamma J$.
+    struct DecayPreconditioner;
+
+    impl Preconditioner<Decay> for DecayPreconditioner {
+        fn setup(
+            _problem: &mut Decay,
+            _t: f64,
+            _y: &[f64],
+            _fy: &[f64],
+            _jok: bool,
+            _gamma: f64,
+        ) -> Result<bool, CallbackError> {
+            Ok(true)
+        }
+
+        fn solve(
+            problem: &mut Decay,
+            _t: f64,
+            _y: &[f64],
+            _fy: &[f64],
+            r: &[f64],
+            z: &mut [f64],
+            gamma: f64,
+            _delta: f64,
+            _side: PreconditionerType,
+        ) -> Result<(), CallbackError> {
+            for (z, &r) in z.iter_mut().zip(r) {
+                *z = r / (1.0 + gamma * problem.rate);
+            }
+            Ok(())
+        }
+    }
+
+    fn decay() -> Decay {
+        Decay {
+            rate: 1.0,
+            rhs_calls: 0,
+        }
     }
 
     #[test]
-    fn dense_solver_owns_matrix() {
+    fn dense_solver_owns_matrix_and_returns_user_data() {
         let ctx = SunContext::new();
         let mut state = NVector::new_serial(1, &ctx).unwrap();
         state.slice_mut()[0] = 1.0;
@@ -450,9 +651,9 @@ mod tests {
         absolute_tolerance.slice_mut()[0] = 1e-12;
         let matrix = DenseMatrix::new(1, 1, &ctx).unwrap();
         let linear = LinearSolver::dense(&state, matrix).unwrap();
-        let mut solver = Cvode::new_bdf(&ctx);
+        let mut solver = Cvode::new_bdf(&ctx, decay());
 
-        solver.init(Some(decay), 0.0, &state).unwrap();
+        solver.init(0.0, &state).unwrap();
         solver.set_tolerances(1e-10, &absolute_tolerance).unwrap();
         solver.set_linear_solver(linear).unwrap();
         let second = LinearSolver::spgmr(&state).unwrap();
@@ -460,12 +661,80 @@ mod tests {
             solver.set_linear_solver(second),
             Err(CvodeError::LinearSolverAlreadyAttached)
         );
-        solver.set_jacobian(Some(decay_jacobian)).unwrap();
 
         let mut time = 0.0;
         solver.integrate(1.0, &mut state, &mut time).unwrap();
         assert!((state.slice()[0] - (-1.0_f64).exp()).abs() < 1e-7);
         assert!((time - 1.0).abs() < 1e-12);
+        assert!(solver.user_data().rhs_calls > 0);
+        assert!(solver.into_user_data().rhs_calls > 0);
+    }
+
+    #[test]
+    fn preconditioned_spgmr_with_own_error_weights() {
+        let ctx = SunContext::new();
+        let mut state = NVector::new_serial(2, &ctx).unwrap();
+        state.slice_mut().copy_from_slice(&[1.0, 2.0]);
+        let linear = LinearSolver::spgmr_with_options(&state, SpgmrOptions::default()).unwrap();
+        let mut solver = Cvode::new_bdf(&ctx, decay());
+        solver.init(0.0, &state).unwrap();
+        solver.set_wf_tolerances();
+        solver.set_linear_solver(linear).unwrap();
+        solver.set_preconditioner::<DecayPreconditioner>().unwrap();
+
+        let mut time = 0.0;
+        solver.integrate(1.0, &mut state, &mut time).unwrap();
+        let e = (-1.0_f64).exp();
+        assert!((state.slice()[0] - e).abs() < 1e-7);
+        assert!((state.slice()[1] - 2.0 * e).abs() < 1e-7);
+
+        // The problem can change between integrations.
+        solver.user_data_mut().rate = 0.0;
+        solver.reinit(time, &state).unwrap();
+        let before = state.slice().to_vec();
+        solver.integrate(2.0, &mut state, &mut time).unwrap();
+        assert!((state.slice()[0] - before[0]).abs() < 1e-7);
+    }
+
+    struct Failing {
+        panic: bool,
+    }
+
+    impl Problem for Failing {
+        fn rhs(&mut self, _t: f64, _y: &[f64], _ydot: &mut [f64]) -> Result<(), CallbackError> {
+            assert!(!self.panic, "rhs panicked");
+            Err(CallbackError::Unrecoverable)
+        }
+    }
+
+    fn integrate_failing(panic: bool) -> Result<(), CvodeError> {
+        let ctx = SunContext::new();
+        let mut state = NVector::new_serial(1, &ctx).unwrap();
+        state.slice_mut()[0] = 1.0;
+        let mut solver = Cvode::new_bdf(&ctx, Failing { panic });
+        solver.init(0.0, &state).unwrap();
+        solver.set_tolerances(1e-6, &state.clone()).unwrap();
+        let matrix = DenseMatrix::new(1, 1, &ctx).unwrap();
+        solver
+            .set_linear_solver(LinearSolver::dense(&state, matrix).unwrap())
+            .unwrap();
+        let mut time = 0.0;
+        solver.integrate(1.0, &mut state, &mut time)
+    }
+
+    #[test]
+    fn callback_error_stops_integration() {
+        assert_eq!(integrate_failing(false), Err(CvodeError::RHSFuncFailure));
+    }
+
+    #[test]
+    fn callback_panic_is_resumed() {
+        let payload = std::panic::catch_unwind(|| integrate_failing(true)).unwrap_err();
+        assert!(
+            payload
+                .downcast_ref::<&str>()
+                .is_some_and(|m| *m == "rhs panicked")
+        );
     }
 
     #[test]
@@ -473,8 +742,8 @@ mod tests {
         let ctx = SunContext::new();
         let state = NVector::new_serial(2, &ctx).unwrap();
         let short = NVector::new_serial(1, &ctx).unwrap();
-        let mut solver = Cvode::new_bdf(&ctx);
-        solver.init(Some(decay), 0.0, &state).unwrap();
+        let mut solver = Cvode::new_bdf(&ctx, decay());
+        solver.init(0.0, &state).unwrap();
         assert_eq!(
             solver.set_tolerances(1e-6, &short),
             Err(CvodeError::InvalidVectorLength {
