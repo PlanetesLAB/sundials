@@ -1,3 +1,5 @@
+use std::marker::PhantomData;
+
 use sundials_sys::{
     N_VClone, N_VDestroy_Serial, N_VGetArrayPointer_Serial, N_VNew_Serial, N_VScale, N_Vector,
     SUNContext,
@@ -5,21 +7,19 @@ use sundials_sys::{
 
 use crate::SunContext;
 
-pub struct NVector {
+pub struct NVector<'ctx> {
     ptr: N_Vector,
     len: usize,
     ctx: SUNContext,
+    context: PhantomData<&'ctx SunContext>,
 }
 
-impl NVector {
+impl<'ctx> NVector<'ctx> {
     /// Create a new serial [`NVector`] of the given length, associated with the provided [`SunContext`].
-    ///
-    /// # Safety
-    /// `ctx` must outlive the vector and all of its clones.
     ///
     /// # Errors
     /// Returns an error for zero or unrepresentable length, or allocation failure.
-    pub unsafe fn new_serial(len: usize, ctx: &SunContext) -> Result<Self, NVectorError> {
+    pub fn new_serial(len: usize, ctx: &'ctx SunContext) -> Result<Self, NVectorError> {
         if len == 0 {
             return Err(NVectorError::InvalidLength);
         }
@@ -32,6 +32,7 @@ impl NVector {
             ptr,
             len,
             ctx: ctx.as_raw(),
+            context: PhantomData,
         })
     }
 
@@ -71,14 +72,14 @@ impl NVector {
     }
 }
 
-impl Drop for NVector {
+impl Drop for NVector<'_> {
     #[inline]
     fn drop(&mut self) {
         unsafe { N_VDestroy_Serial(self.ptr) };
     }
 }
 
-impl Clone for NVector {
+impl Clone for NVector<'_> {
     fn clone(&self) -> Self {
         unsafe {
             let new = N_VClone(self.ptr);
@@ -89,6 +90,7 @@ impl Clone for NVector {
                 ptr: new,
                 len: self.len,
                 ctx: self.ctx,
+                context: PhantomData,
             }
         }
     }

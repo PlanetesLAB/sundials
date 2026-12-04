@@ -3,28 +3,28 @@ use sundials_sys::{
     SUNDenseMatrix_Rows, SUNMatDestroy, SUNMatGetID, SUNMatrix, SUNMatrix_ID_SUNMATRIX_DENSE,
 };
 
+use std::marker::PhantomData;
+
 use crate::SunContext;
 
 /// An owned SUNDIALS dense matrix.
-pub struct DenseMatrix {
+pub struct DenseMatrix<'ctx> {
     ptr: SUNMatrix,
     rows: usize,
     columns: usize,
     ctx: SUNContext,
+    context: PhantomData<&'ctx SunContext>,
 }
 
-impl DenseMatrix {
+impl<'ctx> DenseMatrix<'ctx> {
     /// Allocate a column-major dense matrix in `ctx`.
-    ///
-    /// # Safety
-    /// `ctx` must outlive this matrix and any solver that owns it.
     ///
     /// # Errors
     /// Returns an error for invalid dimensions or allocation failure.
-    pub unsafe fn new(
+    pub fn new(
         rows: usize,
         columns: usize,
-        ctx: &SunContext,
+        ctx: &'ctx SunContext,
     ) -> Result<Self, DenseMatrixError> {
         if rows == 0 || columns == 0 {
             return Err(DenseMatrixError::InvalidDimensions);
@@ -44,6 +44,7 @@ impl DenseMatrix {
             rows,
             columns,
             ctx: ctx.as_raw(),
+            context: PhantomData,
         })
     }
 
@@ -73,7 +74,7 @@ impl DenseMatrix {
     }
 }
 
-impl Drop for DenseMatrix {
+impl Drop for DenseMatrix<'_> {
     fn drop(&mut self) {
         unsafe { SUNMatDestroy(self.ptr) };
     }

@@ -200,23 +200,20 @@ pub struct KinsolStatistics {
 }
 
 /// RAII wrapper for a SUNDIALS KINSOL nonlinear solver.
-pub struct Kinsol {
+pub struct Kinsol<'ctx> {
     ptr: *mut c_void,
     ctx: SUNContext,
-    linear_solver: Option<LinearSolver>,
+    linear_solver: Option<LinearSolver<'ctx>>,
     dimension: Option<usize>,
 }
 
-impl Kinsol {
+impl<'ctx> Kinsol<'ctx> {
     /// Create a KINSOL solver associated with `ctx`.
-    ///
-    /// # Safety
-    /// `ctx` must outlive the solver and all objects attached to it.
     ///
     /// # Errors
     /// Returns [`KinsolError::CreationFailed`] when SUNDIALS cannot allocate
     /// the solver.
-    pub unsafe fn new(ctx: &SunContext) -> Result<Self, KinsolError> {
+    pub fn new(ctx: &'ctx SunContext) -> Result<Self, KinsolError> {
         let ptr = unsafe { KINCreate(ctx.as_raw()) };
         if ptr.is_null() {
             Err(KinsolError::CreationFailed)
@@ -276,7 +273,10 @@ impl Kinsol {
 
     /// Attach and own a linear solver and its optional matrix. KINSOL requires
     /// right preconditioning for iterative linear solvers.
-    pub fn set_linear_solver(&mut self, linear_solver: LinearSolver) -> Result<(), KinsolError> {
+    pub fn set_linear_solver(
+        &mut self,
+        linear_solver: LinearSolver<'ctx>,
+    ) -> Result<(), KinsolError> {
         if self.linear_solver.is_some() {
             return Err(KinsolError::LinearSolverAlreadyAttached);
         }
@@ -456,7 +456,7 @@ impl Kinsol {
     }
 }
 
-impl Drop for Kinsol {
+impl Drop for Kinsol<'_> {
     fn drop(&mut self) {
         if !self.ptr.is_null() {
             unsafe { KINFree(&raw mut self.ptr) };
@@ -530,31 +530,29 @@ mod tests {
     #[test]
     fn solves_constrained_system_with_right_preconditioning() {
         let context = SunContext::new();
-        let mut solution = unsafe { NVector::new_serial(2, &context) }.unwrap();
+        let mut solution = NVector::new_serial(2, &context).unwrap();
         solution.slice_mut().copy_from_slice(&[1.0, 1.0]);
-        let mut scale = unsafe { NVector::new_serial(2, &context) }.unwrap();
+        let mut scale = NVector::new_serial(2, &context).unwrap();
         scale.slice_mut().fill(1.0);
-        let mut constraints = unsafe { NVector::new_serial(2, &context) }.unwrap();
+        let mut constraints = NVector::new_serial(2, &context).unwrap();
         constraints.slice_mut().fill(2.0);
 
-        let linear_solver = unsafe {
-            LinearSolver::spgmr_with_options(
-                &solution,
-                SpgmrOptions {
-                    preconditioner: PreconditionerType::Right,
-                    max_krylov_dimension: 10,
-                    max_restarts: 2,
-                    gram_schmidt: GramSchmidtType::Modified,
-                },
-            )
-        }
+        let linear_solver = LinearSolver::spgmr_with_options(
+            &solution,
+            SpgmrOptions {
+                preconditioner: PreconditionerType::Right,
+                max_krylov_dimension: 10,
+                max_restarts: 2,
+                gram_schmidt: GramSchmidtType::Modified,
+            },
+        )
         .unwrap();
         let mut data = Box::<UserData>::default();
-        let mut solver = unsafe { Kinsol::new(&context) }.unwrap();
+        let mut solver = Kinsol::new(&context).unwrap();
         solver.init(Some(system), &solution).unwrap();
         unsafe { solver.set_user_data(data.as_mut()) }.unwrap();
         solver.set_linear_solver(linear_solver).unwrap();
-        let second = unsafe { LinearSolver::spgmr(&solution) }.unwrap();
+        let second = LinearSolver::spgmr(&solution).unwrap();
         assert_eq!(
             solver.set_linear_solver(second),
             Err(KinsolError::LinearSolverAlreadyAttached)
@@ -597,23 +595,21 @@ mod tests {
     #[test]
     fn rejects_mismatched_vector_lengths_before_ffi() {
         let context = SunContext::new();
-        let mut solution = unsafe { NVector::new_serial(2, &context) }.unwrap();
-        let scale = unsafe { NVector::new_serial(1, &context) }.unwrap();
-        let linear_result = unsafe {
-            LinearSolver::spgmr_with_options(
-                &solution,
-                SpgmrOptions {
-                    max_krylov_dimension: usize::MAX,
-                    ..SpgmrOptions::default()
-                },
-            )
-        };
+        let mut solution = NVector::new_serial(2, &context).unwrap();
+        let scale = NVector::new_serial(1, &context).unwrap();
+        let linear_result = LinearSolver::spgmr_with_options(
+            &solution,
+            SpgmrOptions {
+                max_krylov_dimension: usize::MAX,
+                ..SpgmrOptions::default()
+            },
+        );
         assert!(matches!(
             linear_result,
             Err(LinearSolverError::ValueOutOfRange("max_krylov_dimension"))
         ));
 
-        let mut solver = unsafe { Kinsol::new(&context) }.unwrap();
+        let mut solver = Kinsol::new(&context).unwrap();
         solver.init(Some(system), &solution).unwrap();
         assert_eq!(
             solver.init(Some(system), &solution),

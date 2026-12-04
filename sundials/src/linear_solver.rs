@@ -6,13 +6,16 @@ use sundials_sys::{
     SUNPrecType_SUN_PREC_RIGHT,
 };
 
-use crate::{DenseMatrix, NVector};
+use std::marker::PhantomData;
 
-pub struct LinearSolver {
+use crate::{DenseMatrix, NVector, SunContext};
+
+pub struct LinearSolver<'ctx> {
     ptr: SUNLinearSolver,
     ctx: SUNContext,
-    matrix: Option<DenseMatrix>,
+    matrix: Option<DenseMatrix<'ctx>>,
     dimension: usize,
+    context: PhantomData<&'ctx SunContext>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -101,25 +104,21 @@ impl std::fmt::Display for LinearSolverError {
 
 impl std::error::Error for LinearSolverError {}
 
-impl LinearSolver {
+impl<'ctx> LinearSolver<'ctx> {
     /// Create an SPGMR solver with left preconditioning.
     ///
     /// # Errors
     /// Returns an error if SUNDIALS cannot create or configure the solver.
-    /// # Safety
-    /// The vector's context must outlive the solver.
-    pub unsafe fn spgmr(y: &NVector) -> Result<Self, LinearSolverError> {
-        unsafe { Self::spgmr_with_options(y, SpgmrOptions::default()) }
+    pub fn spgmr(y: &NVector<'ctx>) -> Result<Self, LinearSolverError> {
+        Self::spgmr_with_options(y, SpgmrOptions::default())
     }
 
     /// Create a configurable SPGMR solver. KINSOL requires right preconditioning.
     ///
     /// # Errors
     /// Returns an error for out-of-range options or a SUNDIALS failure.
-    /// # Safety
-    /// The vector's context must outlive the solver.
-    pub unsafe fn spgmr_with_options(
-        y: &NVector,
+    pub fn spgmr_with_options(
+        y: &NVector<'ctx>,
         options: SpgmrOptions,
     ) -> Result<Self, LinearSolverError> {
         let maxl = i32::try_from(options.max_krylov_dimension)
@@ -138,6 +137,7 @@ impl LinearSolver {
             ctx,
             matrix: None,
             dimension: y.len(),
+            context: PhantomData,
         };
         let status = unsafe { SUNLinSol_SPGMRSetGSType(ptr, options.gram_schmidt.as_raw()) };
         if status != 0 {
@@ -154,9 +154,7 @@ impl LinearSolver {
     ///
     /// # Errors
     /// Returns an error if SUNDIALS cannot allocate the solver.
-    /// # Safety
-    /// The vector's context must outlive the solver.
-    pub unsafe fn spfgmr(y: &NVector) -> Result<Self, LinearSolverError> {
+    pub fn spfgmr(y: &NVector<'ctx>) -> Result<Self, LinearSolverError> {
         let ctx = y.context_raw();
         let ptr =
             unsafe { SUNLinSol_SPFGMR(y.as_raw(), PreconditionerType::Left.as_raw(), 0, ctx) };
@@ -167,9 +165,7 @@ impl LinearSolver {
     ///
     /// # Errors
     /// Returns an error if SUNDIALS cannot allocate the solver.
-    /// # Safety
-    /// The vector's context must outlive the solver.
-    pub unsafe fn spbcgs(y: &NVector) -> Result<Self, LinearSolverError> {
+    pub fn spbcgs(y: &NVector<'ctx>) -> Result<Self, LinearSolverError> {
         let ctx = y.context_raw();
         let ptr =
             unsafe { SUNLinSol_SPBCGS(y.as_raw(), PreconditionerType::Left.as_raw(), 0, ctx) };
@@ -180,9 +176,7 @@ impl LinearSolver {
     ///
     /// # Errors
     /// Returns an error if SUNDIALS cannot allocate the solver.
-    /// # Safety
-    /// The vector's context must outlive the solver.
-    pub unsafe fn sptfqmr(y: &NVector) -> Result<Self, LinearSolverError> {
+    pub fn sptfqmr(y: &NVector<'ctx>) -> Result<Self, LinearSolverError> {
         let ctx = y.context_raw();
         let ptr =
             unsafe { SUNLinSol_SPTFQMR(y.as_raw(), PreconditionerType::Left.as_raw(), 0, ctx) };
@@ -194,9 +188,7 @@ impl LinearSolver {
     /// # Errors
     /// Returns an error if the matrix is not square with the vector's length,
     /// the contexts differ, or SUNDIALS cannot allocate the solver.
-    /// # Safety
-    /// The vector and matrix context must outlive the solver.
-    pub unsafe fn dense(y: &NVector, matrix: DenseMatrix) -> Result<Self, LinearSolverError> {
+    pub fn dense(y: &NVector<'ctx>, matrix: DenseMatrix<'ctx>) -> Result<Self, LinearSolverError> {
         if y.context_raw() != matrix.context_raw() {
             return Err(LinearSolverError::ContextMismatch);
         }
@@ -213,6 +205,7 @@ impl LinearSolver {
             ctx,
             matrix: Some(matrix),
             dimension: y.len(),
+            context: PhantomData,
         })
     }
 
@@ -229,6 +222,7 @@ impl LinearSolver {
                 ctx,
                 matrix: None,
                 dimension,
+                context: PhantomData,
             })
         }
     }
@@ -253,7 +247,7 @@ impl LinearSolver {
     }
 }
 
-impl Drop for LinearSolver {
+impl Drop for LinearSolver<'_> {
     fn drop(&mut self) {
         unsafe { SUNLinSolFree(self.ptr) };
     }

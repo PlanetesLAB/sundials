@@ -1,4 +1,5 @@
 use std::ffi::{CString, c_void};
+use std::marker::PhantomData;
 
 use sundials_sys::{
     CV_BDF, CV_NORMAL, CV_ONE_STEP, CVEwtFn, CVLsJacFn, CVLsPrecSetupFn, CVLsPrecSolveFn, CVRhsFn,
@@ -14,24 +15,22 @@ use sundials_sys::{
 
 use crate::{LinearSolver, NVector, SunContext};
 
-pub struct Cvode {
+pub struct Cvode<'ctx> {
     ptr: *mut c_void,
     ctx: SUNContext,
-    linear_solver: Option<LinearSolver>,
+    linear_solver: Option<LinearSolver<'ctx>>,
     dimension: Option<usize>,
+    context: PhantomData<&'ctx SunContext>,
 }
 
-impl Cvode {
+impl<'ctx> Cvode<'ctx> {
     /// Create a new CVODE solver in BDF mode with the given context.
-    ///
-    /// # Safety
-    /// `ctx` must outlive the solver and all objects attached to it.
     ///
     /// # Panics
     /// Panics if the solver creation fails (i.e., if the returned pointer is null
     /// which can happen if there is an issue with the context).
     #[must_use]
-    pub unsafe fn new_bdf(ctx: &SunContext) -> Self {
+    pub fn new_bdf(ctx: &'ctx SunContext) -> Self {
         let p = unsafe { CVodeCreate(CV_BDF, ctx.as_raw()) };
         assert!(!p.is_null());
         Self {
@@ -39,6 +38,7 @@ impl Cvode {
             ctx: ctx.as_raw(),
             linear_solver: None,
             dimension: None,
+            context: PhantomData,
         }
     }
 
@@ -59,7 +59,7 @@ impl Cvode {
         })
     }
 
-    pub fn init(&mut self, rhs: CVRhsFn, t0: f64, y: &NVector) -> Result<(), CvodeError> {
+    pub fn init(&mut self, rhs: CVRhsFn, t0: f64, y: &NVector<'ctx>) -> Result<(), CvodeError> {
         if self.dimension.is_some() {
             return Err(CvodeError::AlreadyInitialized);
         }
@@ -69,18 +69,22 @@ impl Cvode {
         Ok(())
     }
 
-    pub fn reinit(&mut self, t0: f64, y: &NVector) -> Result<(), CvodeError> {
+    pub fn reinit(&mut self, t0: f64, y: &NVector<'ctx>) -> Result<(), CvodeError> {
         self.check_vector("state", y)?;
         CvodeError::from_raw(unsafe { CVodeReInit(self.ptr, t0, y.as_raw()) })
     }
 
-    pub fn set_tolerances(&mut self, reltol: f64, abstol: &NVector) -> Result<(), CvodeError> {
+    pub fn set_tolerances(
+        &mut self,
+        reltol: f64,
+        abstol: &NVector<'ctx>,
+    ) -> Result<(), CvodeError> {
         self.check_vector("absolute tolerance", abstol)?;
         CvodeError::from_raw(unsafe { CVodeSVtolerances(self.ptr, reltol, abstol.as_raw()) })
     }
 
     /// Attach a linear solver and take ownership of it and its optional matrix.
-    pub fn set_linear_solver(&mut self, linsol: LinearSolver) -> Result<(), CvodeError> {
+    pub fn set_linear_solver(&mut self, linsol: LinearSolver<'ctx>) -> Result<(), CvodeError> {
         if self.linear_solver.is_some() {
             return Err(CvodeError::LinearSolverAlreadyAttached);
         }
@@ -110,7 +114,12 @@ impl Cvode {
     /// # Errors
     /// Returns an error if the integration fails, which can happen for various reasons such as exceeding
     /// the maximum number of steps, convergence failures, or issues with the right-hand side function.
-    pub fn integrate(&mut self, tout: f64, y: &mut NVector, t: &mut f64) -> Result<(), CvodeError> {
+    pub fn integrate(
+        &mut self,
+        tout: f64,
+        y: &mut NVector<'ctx>,
+        t: &mut f64,
+    ) -> Result<(), CvodeError> {
         self.check_vector("state", y)?;
         let retval = unsafe { CVode(self.ptr, tout, y.as_raw(), t, CV_NORMAL) };
         CvodeError::from_raw(retval)
@@ -119,7 +128,7 @@ impl Cvode {
     pub fn integrate_one_step(
         &mut self,
         tout: f64,
-        y: &mut NVector,
+        y: &mut NVector<'ctx>,
         t: &mut f64,
     ) -> Result<(), CvodeError> {
         self.check_vector("state", y)?;
@@ -167,7 +176,7 @@ impl Cvode {
         unsafe { CVodeWFtolerances(self.ptr, efun) };
     }
 
-    pub fn set_constraints(&mut self, constraints: &NVector) -> Result<(), CvodeError> {
+    pub fn set_constraints(&mut self, constraints: &NVector<'ctx>) -> Result<(), CvodeError> {
         self.check_vector("constraints", constraints)?;
         CvodeError::from_raw(unsafe { CVodeSetConstraints(self.ptr, constraints.as_raw()) })
     }
@@ -193,7 +202,7 @@ impl Cvode {
         }
     }
 
-    fn check_vector(&self, vector: &'static str, value: &NVector) -> Result<(), CvodeError> {
+    fn check_vector(&self, vector: &'static str, value: &NVector<'ctx>) -> Result<(), CvodeError> {
         self.check_context(value.context_raw())?;
         self.check_dimension(vector, value.len())
     }
@@ -282,7 +291,7 @@ impl Cvode {
     }
 }
 
-impl Drop for Cvode {
+impl Drop for Cvode<'_> {
     #[inline(always)]
     fn drop(&mut self) {
         unsafe { CVodeFree(&raw mut self.ptr) };
@@ -392,18 +401,18 @@ mod tests {
     #[test]
     fn dense_solver_owns_matrix() {
         let ctx = SunContext::new();
-        let mut state = unsafe { NVector::new_serial(1, &ctx) }.unwrap();
+        let mut state = NVector::new_serial(1, &ctx).unwrap();
         state.slice_mut()[0] = 1.0;
-        let mut absolute_tolerance = unsafe { NVector::new_serial(1, &ctx) }.unwrap();
+        let mut absolute_tolerance = NVector::new_serial(1, &ctx).unwrap();
         absolute_tolerance.slice_mut()[0] = 1e-12;
-        let matrix = unsafe { DenseMatrix::new(1, 1, &ctx) }.unwrap();
-        let linear = unsafe { LinearSolver::dense(&state, matrix) }.unwrap();
-        let mut solver = unsafe { Cvode::new_bdf(&ctx) };
+        let matrix = DenseMatrix::new(1, 1, &ctx).unwrap();
+        let linear = LinearSolver::dense(&state, matrix).unwrap();
+        let mut solver = Cvode::new_bdf(&ctx);
 
         solver.init(Some(decay), 0.0, &state).unwrap();
         solver.set_tolerances(1e-10, &absolute_tolerance).unwrap();
         solver.set_linear_solver(linear).unwrap();
-        let second = unsafe { LinearSolver::spgmr(&state) }.unwrap();
+        let second = LinearSolver::spgmr(&state).unwrap();
         assert_eq!(
             solver.set_linear_solver(second),
             Err(CvodeError::LinearSolverAlreadyAttached)
@@ -419,9 +428,9 @@ mod tests {
     #[test]
     fn rejects_wrong_vector_length_before_ffi() {
         let ctx = SunContext::new();
-        let state = unsafe { NVector::new_serial(2, &ctx) }.unwrap();
-        let short = unsafe { NVector::new_serial(1, &ctx) }.unwrap();
-        let mut solver = unsafe { Cvode::new_bdf(&ctx) };
+        let state = NVector::new_serial(2, &ctx).unwrap();
+        let short = NVector::new_serial(1, &ctx).unwrap();
+        let mut solver = Cvode::new_bdf(&ctx);
         solver.init(Some(decay), 0.0, &state).unwrap();
         assert_eq!(
             solver.set_tolerances(1e-6, &short),

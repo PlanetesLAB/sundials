@@ -101,7 +101,7 @@ mod tests {
     #[test]
     fn checked_serial_views_expose_slices() {
         let ctx = SunContext::new();
-        let vector = unsafe { NVector::new_serial(2, &ctx) }.unwrap();
+        let vector = NVector::new_serial(2, &ctx).unwrap();
         {
             let mut view = unsafe { SerialVectorViewMut::from_raw(vector.as_raw()) }.unwrap();
             view.as_mut_slice().copy_from_slice(&[2.0, 3.0]);
