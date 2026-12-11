@@ -331,14 +331,14 @@ dependencies = [
 
 [[package]]
 name = "sundials"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "sundials-sys",
 ]
 
 [[package]]
 name = "sundials-sys"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "bindgen 0.73.2",
  "cmake",
