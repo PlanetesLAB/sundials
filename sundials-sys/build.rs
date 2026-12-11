@@ -107,6 +107,9 @@ fn build_vendor_sundials(klu: &Library) -> (Library, &'static str) {
     }
 
     let mut config = cmake::Config::new("vendor/sundials");
+    if env::var("OPT_LEVEL").as_deref().unwrap_or("0") != "0" {
+        config.profile("Release");
+    }
 
     config
         // install dirs
